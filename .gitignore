@@ -1,0 +1,18 @@
+# Environments
+.venv/
+__pycache__/
+*.pyc
+
+# IDE
+.idea/
+
+# Local Claude Code settings
+.claude/
+
+# Data pipeline artifacts (regenerate via the pipeline in CLAUDE.md)
+data/raw/*.zip
+data/interim/
+data/processed/
+
+# Archive of superseded files (safe to regenerate/delete)
+archive/
