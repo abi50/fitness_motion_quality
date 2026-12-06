@@ -1,5 +1,7 @@
 import functools
+import json
 import time
+from datetime import datetime, timezone
 import numpy as np
 from pathlib import Path
 
@@ -22,6 +24,7 @@ tf.get_logger().setLevel("ERROR")  # silence retracing/GPU-availability noise, n
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_PATH = PROJECT_ROOT / "data" / "processed" / "ex6_ready_dataset.npz"
 MODEL_PATH = PROJECT_ROOT / "models" / "ex6_lstm_best.keras"
+RESULTS_PATH = PROJECT_ROOT / "results" / "ex6_loso_results.json"
 
 NUM_JOINTS = 26
 CHANNELS_PER_JOINT = 6  # xyz position | xyz velocity, see prepare_ex6_dataset.py
@@ -154,6 +157,12 @@ def make_callbacks():
 
 
 def main():
+    # Weight init and dropout masks are otherwise nondeterministic, so two
+    # runs of the same fold produce different results - makes it impossible
+    # to tell a real improvement from noise. Augmentation has its own
+    # explicit per-fold seed (SEED + fold_i) already and is unaffected.
+    tf.keras.utils.set_random_seed(SEED)
+
     data = np.load(DATA_PATH, allow_pickle=True)
 
     X = data["sequences"]           # (N, T, J*6)
@@ -178,7 +187,7 @@ def main():
     logo = LeaveOneGroupOut()
     n_folds = logo.get_n_splits(groups=person_ids)
 
-    fold_accs, fold_f1s = [], []
+    fold_accs, fold_f1s, fold_persons, fold_baselines = [], [], [], []
     all_y_true, all_y_pred = [], []
 
     for fold_i, (trainval_idx, test_idx) in enumerate(logo.split(X, y, groups=person_ids)):
@@ -186,10 +195,15 @@ def main():
         print(f"\nFold {fold_i + 1}/{n_folds} starting...")
         rng = np.random.default_rng(SEED + fold_i)
         trainval_persons = np.unique(person_ids[trainval_idx])
-        val_person = rng.choice(trainval_persons)
+        # A single validation person is a very noisy early-stopping signal -
+        # with only ~8 trainval subjects, one unlucky (near one-class) person
+        # can pin val_accuracy at a near-constant value for the whole run.
+        # Using ~1/4 of the trainval subjects shrinks that noise.
+        n_val_persons = max(1, round(0.25 * len(trainval_persons)))
+        val_persons = rng.choice(trainval_persons, size=n_val_persons, replace=False)
 
-        train_idx = trainval_idx[person_ids[trainval_idx] != val_person]
-        val_idx = trainval_idx[person_ids[trainval_idx] == val_person]
+        train_idx = trainval_idx[~np.isin(person_ids[trainval_idx], val_persons)]
+        val_idx = trainval_idx[np.isin(person_ids[trainval_idx], val_persons)]
 
         X_train, y_train, dur_train = augment_training_set(
             X[train_idx], y[train_idx], norm_lengths[train_idx], mask_value
@@ -211,7 +225,7 @@ def main():
             batch_size=BATCH_SIZE,
             class_weight=class_weights,
             callbacks=make_callbacks(),
-            verbose=0,
+            verbose=2,
         )
 
         probs = model.predict(
@@ -222,25 +236,56 @@ def main():
 
         acc = accuracy_score(y_test, preds)
         f1 = f1_score(y_test, preds, zero_division=0)
+        # Always-predict-majority-class baseline for this held-out person.
+        # Without this, a fold's accuracy alone can't be told apart from
+        # the model just defaulting to that person's dominant label.
+        baseline = max(np.mean(y_test == 1), np.mean(y_test == 0))
         fold_accs.append(acc)
         fold_f1s.append(f1)
+        fold_baselines.append(baseline)
         all_y_true.extend(y_test.tolist())
         all_y_pred.extend(preds.tolist())
 
         held_out = np.unique(person_ids[test_idx])[0]
+        fold_persons.append(str(held_out))
         elapsed = time.time() - fold_start
         print(f"Fold {fold_i + 1}/{n_folds} done (held-out person {held_out}, "
-              f"n={len(test_idx)}): acc={acc:.3f} f1={f1:.3f} [{elapsed:.0f}s]")
+              f"n={len(test_idx)}): acc={acc:.3f} f1={f1:.3f} "
+              f"majority_baseline={baseline:.3f} (delta={acc - baseline:+.3f}) [{elapsed:.0f}s]")
 
     print("\n=== Leave-One-Subject-Out results (Ex6) ===")
-    print(f"Mean accuracy: {np.mean(fold_accs):.3f} +/- {np.std(fold_accs):.3f}")
-    print(f"Mean F1:       {np.mean(fold_f1s):.3f} +/- {np.std(fold_f1s):.3f}")
+    print(f"Mean accuracy:          {np.mean(fold_accs):.3f} +/- {np.std(fold_accs):.3f}")
+    print(f"Mean F1:                {np.mean(fold_f1s):.3f} +/- {np.std(fold_f1s):.3f}")
+    print(f"Mean majority baseline: {np.mean(fold_baselines):.3f}")
+    print(f"Mean delta over baseline: {np.mean(fold_accs) - np.mean(fold_baselines):+.3f}")
 
     print("\nPooled confusion matrix:")
     print(confusion_matrix(all_y_true, all_y_pred))
 
     print("\nPooled classification report:")
+    report = classification_report(
+        all_y_true, all_y_pred, target_names=["Incorrect", "Correct"], output_dict=True
+    )
     print(classification_report(all_y_true, all_y_pred, target_names=["Incorrect", "Correct"]))
+
+    RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RESULTS_PATH.write_text(json.dumps({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "n_folds": n_folds,
+        "mean_accuracy": float(np.mean(fold_accs)),
+        "std_accuracy": float(np.std(fold_accs)),
+        "mean_f1": float(np.mean(fold_f1s)),
+        "std_f1": float(np.std(fold_f1s)),
+        "mean_majority_baseline": float(np.mean(fold_baselines)),
+        "mean_delta_over_baseline": float(np.mean(fold_accs) - np.mean(fold_baselines)),
+        "per_fold": [
+            {"held_out_person": p, "accuracy": a, "f1": f, "majority_baseline": b, "delta": a - b}
+            for p, a, f, b in zip(fold_persons, fold_accs, fold_f1s, fold_baselines)
+        ],
+        "confusion_matrix": confusion_matrix(all_y_true, all_y_pred).tolist(),
+        "classification_report": report,
+    }, indent=2))
+    print("Saved LOSO results to:", RESULTS_PATH)
 
     # Final deployment model: fit on (almost) everyone, holding out 2
     # subjects only to pick a stopping point. LOSO above is what tells you
@@ -268,7 +313,7 @@ def main():
         batch_size=BATCH_SIZE,
         class_weight=class_weights,
         callbacks=make_callbacks(),
-        verbose=0,
+        verbose=2,
     )
 
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
